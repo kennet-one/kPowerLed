@@ -36,9 +36,9 @@
 
 #define RX_SIZE 512
 #define RECOVERY_CHECK_MS 5000U
-#define ACK_FRESH_MS 30000U
+#define ACK_FRESH_MS 45000U   /* 3 x 15s HELLO beats: reactive root gives no unsolicited acks */
 #define RECOVERY_BURST_MS 5000U
-#define RECOVERY_RECONNECT_MS 30000U
+#define RECOVERY_RECONNECT_MS 60000U  /* full confirmed stale window before soft reconnect */
 #define RECOVERY_RESTART_MS 75000U
 #define RECOVERY_LOG_MS 15000U
 #define RECOVERY_ACTION_BACKOFF_MS 20000U
@@ -71,6 +71,7 @@ static uint32_t s_last_burst_ms;
 static uint32_t s_last_recovery_log_ms;
 static uint32_t s_last_recovery_action_ms;
 static uint32_t s_last_soft_reconnect_ms;
+static uint32_t s_reconnect_confirm_ms;  /* first-stale crossing: probe before tearing the link */
 static uint32_t s_boot_seq;
 static uint16_t s_parent_disconnect_count;
 static uint16_t s_no_parent_count;
@@ -280,6 +281,7 @@ static void recovery_task(void *arg)
 			}
 			s_recovery_phase = RECOVERY_OK;
 			s_unhealthy_since_ms = 0;
+			s_reconnect_confirm_ms = 0;
 			s_last_recovery_reason = MESH_V2_RECOVERY_REASON_NONE;
 			s_last_soft_reconnect_ms = 0;
 			if (!s_telemetry_synced) {
@@ -301,11 +303,18 @@ static void recovery_task(void *arg)
 			s_last_burst_ms = now;
 			request_root_resync();
 		}
-		if (down_ms >= RECOVERY_RECONNECT_MS &&
-		    (s_last_soft_reconnect_ms == 0 ||
-		     now - s_last_soft_reconnect_ms >= RECOVERY_ACTION_BACKOFF_MS) &&
-		    !keemash_mesh_ota_receiver_active() &&
-		    !keemash_mesh_ota_v3_receiver_active()) {
+		if (down_ms >= RECOVERY_RECONNECT_MS && s_reconnect_confirm_ms == 0) {
+			/* first crossing: re-hello once before tearing the WiFi link; any ack
+			 * (fresh branch) resets the whole state machine */
+			s_reconnect_confirm_ms = now;
+			request_root_resync();
+		} else if (down_ms >= RECOVERY_RECONNECT_MS && s_reconnect_confirm_ms != 0
+		           && now - s_reconnect_confirm_ms >= RECOVERY_BURST_MS
+		           && (s_last_soft_reconnect_ms == 0 ||
+		               now - s_last_soft_reconnect_ms >= RECOVERY_ACTION_BACKOFF_MS)
+		           && !keemash_mesh_ota_receiver_active()
+		           && !keemash_mesh_ota_v3_receiver_active()) {
+			s_reconnect_confirm_ms = 0;
 			s_last_soft_reconnect_ms = now;
 			s_recovery_phase = RECOVERY_RECONNECT;
 			s_soft_reconnect_count++;
@@ -385,7 +394,8 @@ static void on_parent_connected(const mesh_event_connected_t *connected)
 	memcpy(s_parent_addr.addr, connected->connected.bssid, sizeof(s_parent_addr.addr));
 	s_parent_connected = true;
 	s_telemetry_synced = false;
-	s_unhealthy_since_ms = tick_ms();
+	s_unhealthy_since_ms = 0;   /* do not anchor the reconnect clock at join: a join without
+	                                   v2 within 30s is NORMAL during route re-resolution */
 	mesh_v2_link_parent_connected();
 	update_topology();
 	update_diagnostics();
@@ -418,6 +428,7 @@ static void mesh_event_handler(void *arg, esp_event_base_t base,
 		s_last_parent_disconnect_reason = (uint8_t)event->reason;
 		s_last_recovery_reason = MESH_V2_RECOVERY_REASON_PARENT_DISC;
 		s_unhealthy_since_ms = tick_ms();
+		s_reconnect_confirm_ms = 0;
 		mesh_v2_link_parent_disconnected();
 		mesh_log_stream_clear_tx_accepted();
 		ESP_LOGW(TAG, "parent disconnected reason=%d", event->reason);

@@ -57,6 +57,7 @@ esp_err_t mesh_v2_link_init(const char *tag, bool relay_eligible)
 	if (s_tx_broker) return ESP_OK;
 	keemash_mesh_tx_broker_config_t config = {
 		.slots = 24,
+		.control_reserved_slots = 4,  /* keep HELLO/ACK enqueuable under bulk log/nodeinfo TX */
 		.max_packet_size = 512,
 		.task_stack_words = 4096,
 		.task_priority = 7,
